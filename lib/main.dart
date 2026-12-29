@@ -5,9 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
 
-const purple = Color(0xFF8B5CF6);
+const purple = Color(0xFF9461FF);
 const background = Color(0xFF09090D);
-const surface = Color(0xFF15151D);
+const surface = Color(0xFF17171F);
+const muted = Color(0xFF9999A8);
 
 void main() {
   runApp(const MachineGuardianApp());
@@ -29,7 +30,6 @@ class MachineGuardianApp extends StatelessWidget {
           surface: surface,
         ),
         useMaterial3: true,
-        fontFamily: 'Roboto',
       ),
       home: const GuardianHome(),
     );
@@ -46,14 +46,34 @@ class GuardianHome extends StatefulWidget {
 class _GuardianHomeState extends State<GuardianHome> {
   int selectedPage = 0;
   bool scanning = false;
+
+  String scanStep = '';
+  double scanProgress = 0;
+
   String? resultTitle;
   String? resultDetails;
+
   List<String> history = [];
 
+  Future<void> updateProgress(String step, double value) async {
+    if (!mounted) return;
+
+    setState(() {
+      scanStep = step;
+      scanProgress = value;
+    });
+
+    await Future<void>.delayed(
+      const Duration(milliseconds: 35),
+    );
+  }
+
   Future<void> scanFile() async {
+    if (scanning) return;
+
     final file = await FilePicker.pickFile(
       type: FileType.custom,
-      allowedExtensions: ['mcaddon', 'mcpack', 'mcworld'],
+      allowedExtensions: ['mcaddon', 'mcpack'],
     );
 
     if (file == null || !mounted) return;
@@ -62,132 +82,413 @@ class _GuardianHomeState extends State<GuardianHome> {
       scanning = true;
       resultTitle = null;
       resultDetails = null;
+      scanProgress = 0;
+      scanStep = 'Preparando análise...';
     });
 
     try {
       final length = file.lengthSync() ?? await file.length();
 
       if (length == null || length == 0) {
-        throw Exception('Não foi possível ler o arquivo.');
+        throw Exception('Arquivo vazio ou inacessível.');
       }
 
       if (length > 100 * 1024 * 1024) {
-        throw Exception('Arquivo muito grande. Limite inicial: 100 MB.');
+        throw Exception('O limite de análise é de 100 MB.');
       }
+
+      await updateProgress('Lendo arquivo selecionado...', 0.05);
 
       final bytes = await file.readAsBytes();
-      final archive = ZipDecoder().decodeBytes(bytes);
 
-      if (archive.isEmpty) {
-        throw Exception('O arquivo não contém arquivos ZIP reconhecíveis.');
+      await updateProgress('Abrindo pacote principal...', 0.12);
+
+      final root = ZipDecoder().decodeBytes(bytes);
+
+      if (root.files.isEmpty) {
+        throw Exception('O arquivo compactado está vazio.');
       }
 
-      if (archive.length > 2000) {
+      if (root.files.length > 5000) {
         throw Exception('O pacote possui arquivos demais para esta análise.');
       }
 
-      final manifests = <Map<String, dynamic>>[];
       final warnings = <String>[];
-      final uuids = <String>{};
+      final errors = <String>[];
+      final reports = <String>[];
+      final tree = <String>[];
+
+      final headerUuids = <String, String>{};
+      final moduleUuids = <String, String>{};
+      final dependencies = <Map<String, String>>[];
+
+      int totalFiles = 0;
       int manifestCount = 0;
+      int packageCount = 0;
+      int readmeCount = 0;
 
-      for (final entry in archive) {
-        if (!entry.isFile) continue;
+      Future<void> analyzePackage(
+        Archive archive,
+        String packageFile,
+      ) async {
+        packageCount++;
 
-        final name = entry.name.toLowerCase();
+        final entries = archive.files.where((e) => e.isFile).toList();
 
-        if (name.endsWith('manifest.json')) {
-          if (entry.size > 1024 * 1024) {
-            warnings.add('Um manifest.json ultrapassou o limite de leitura.');
-            continue;
+        totalFiles += entries.length;
+
+        final lowerNames = entries
+            .map((e) => e.name.toLowerCase())
+            .toSet();
+
+        final packageManifests = entries.where((e) {
+          final name = e.name.toLowerCase();
+          return name == 'manifest.json' ||
+              name.endsWith('/manifest.json');
+        }).toList();
+
+        final readmes = entries.where((e) {
+          final name = e.name.toLowerCase();
+          return name == 'readme' ||
+              name.endsWith('/readme') ||
+              name.endsWith('readme.md') ||
+              name.endsWith('readme.txt');
+        });
+
+        readmeCount += readmes.length;
+
+        final folders = <String>{};
+
+        for (final entry in entries) {
+          final parts = entry.name.split('/');
+          if (parts.length > 1) {
+            folders.add(parts.first);
           }
 
+          if (tree.length < 100) {
+            tree.add('${packageFile} / ${entry.name}');
+          }
+        }
+
+        reports.add(
+          'PACOTE: $packageFile\n'
+          'Arquivos: ${entries.length}\n'
+          'Pastas principais: '
+          '${folders.isEmpty ? "Nenhuma" : folders.join(", ")}\n'
+          'README encontrados: ${readmes.length}',
+        );
+
+        if (packageManifests.isEmpty) {
+          warnings.add(
+            '$packageFile: manifest.json não encontrado.',
+          );
+          return;
+        }
+
+        for (final manifest in packageManifests) {
+          await updateProgress(
+            'Lendo ${manifest.name} em $packageFile...',
+            0.30,
+          );
+
           try {
-            final content = utf8.decode(
-              List<int>.from(entry.content),
+            if (manifest.size > 1024 * 1024) {
+              warnings.add(
+                '$packageFile: manifest ultrapassou 1 MB.',
+              );
+              continue;
+            }
+
+            final text = utf8.decode(
+              List<int>.from(manifest.content),
             );
 
-            final data = jsonDecode(content);
+            final decoded = jsonDecode(text);
 
-            if (data is! Map<String, dynamic>) {
-              warnings.add('Manifest com estrutura inesperada.');
+            if (decoded is! Map<String, dynamic>) {
+              errors.add(
+                '$packageFile: manifest não possui um objeto JSON válido.',
+              );
               continue;
             }
 
             manifestCount++;
-            manifests.add(data);
 
-            final header = data['header'];
-            final modules = data['modules'];
+            final header = decoded['header'];
+            final modules = decoded['modules'];
 
-            if (header is! Map || header['uuid'] == null) {
-              warnings.add('Manifest sem UUID de identificação no cabeçalho.');
+            if (header is! Map) {
+              errors.add(
+                '$packageFile: cabeçalho do manifest inválido.',
+              );
+              continue;
+            }
+
+            final packName =
+                header['name']?.toString() ?? packageFile;
+
+            final packUuid =
+                header['uuid']?.toString().toLowerCase() ?? '';
+
+            final version = header['version'];
+
+            reports.add(
+              '\nIDENTIFICAÇÃO\n'
+              'Nome: $packName\n'
+              'UUID: ${packUuid.isEmpty ? "Ausente" : packUuid}\n'
+              'Versão: ${version ?? "Não informada"}\n'
+              'Versão mínima do Minecraft: '
+              '${header['min_engine_version'] ?? "Não informada"}',
+            );
+
+            if (packUuid.isEmpty) {
+              errors.add('$packName: UUID do cabeçalho ausente.');
+            } else if (!RegExp(
+              r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+            ).hasMatch(packUuid)) {
+              errors.add('$packName: formato de UUID inválido.');
+            } else if (headerUuids.containsKey(packUuid)) {
+              errors.add('$packName: UUID de cabeçalho duplicado.');
             } else {
-              final uuid = header['uuid'].toString().toLowerCase();
+              headerUuids[packUuid] = packName;
+            }
 
-              if (!uuids.add(uuid)) {
-                warnings.add('UUID repetido encontrado: $uuid');
-              }
+            if (version is! List || version.length != 3) {
+              warnings.add(
+                '$packName: versão do cabeçalho fora do formato esperado.',
+              );
             }
 
             if (modules is! List || modules.isEmpty) {
-              warnings.add('Manifest sem módulos identificados.');
+              errors.add('$packName: nenhum módulo declarado.');
             } else {
               for (final module in modules) {
-                if (module is Map && module['uuid'] != null) {
-                  final uuid = module['uuid'].toString().toLowerCase();
+                if (module is! Map) {
+                  warnings.add('$packName: módulo com estrutura inválida.');
+                  continue;
+                }
 
-                  if (!uuids.add(uuid)) {
-                    warnings.add('UUID de módulo repetido: $uuid');
-                  }
+                final type = module['type']?.toString() ?? '';
+                final moduleUuid =
+                    module['uuid']?.toString().toLowerCase() ?? '';
+
+                reports.add('Módulo identificado: $type');
+
+                if (type == 'resources') {
+                  reports.add('Categoria: Resource Pack');
+                } else if (type == 'data' || type == 'script') {
+                  reports.add('Categoria: Behavior Pack');
+                }
+
+                if (moduleUuid.isEmpty) {
+                  errors.add('$packName: módulo sem UUID.');
+                } else if (moduleUuids.containsKey(moduleUuid) ||
+                    headerUuids.containsKey(moduleUuid)) {
+                  errors.add('$packName: UUID de módulo duplicado.');
+                } else {
+                  moduleUuids[moduleUuid] = packName;
+                }
+
+                final entryPath = module['entry']?.toString();
+
+                if (entryPath != null &&
+                    !lowerNames.contains(entryPath.toLowerCase())) {
+                  errors.add(
+                    '$packName: arquivo de entrada ausente: $entryPath',
+                  );
                 }
               }
             }
-          } catch (_) {
-            warnings.add('Não foi possível interpretar um manifest.json.');
+
+            final deps = decoded['dependencies'];
+
+            if (deps is List) {
+              for (final dependency in deps) {
+                if (dependency is! Map) continue;
+
+                final uuid =
+                    dependency['uuid']?.toString().toLowerCase();
+
+                if (uuid == null || uuid.isEmpty) continue;
+
+                dependencies.add({
+                  'uuid': uuid,
+                  'owner': packName,
+                });
+
+                reports.add(
+                  'Dependência declarada: $uuid',
+                );
+              }
+            }
+          } on FormatException {
+            errors.add(
+              '$packageFile: JSON inválido em ${manifest.name}.',
+            );
+          } catch (e) {
+            warnings.add(
+              '$packageFile: erro ao ler ${manifest.name}: $e',
+            );
           }
         }
       }
 
-      if (manifestCount == 0) {
-        warnings.add('Nenhum manifest.json foi encontrado.');
+      await updateProgress('Identificando pacotes internos...', 0.20);
+
+      final nestedPackages = root.files.where((entry) {
+        final name = entry.name.toLowerCase();
+
+        return entry.isFile &&
+            (name.endsWith('.mcpack') || name.endsWith('.zip'));
+      }).toList();
+
+      final rootManifests = root.files.where((entry) {
+        final name = entry.name.toLowerCase();
+
+        return entry.isFile &&
+            (name == 'manifest.json' ||
+                name.endsWith('/manifest.json'));
+      }).toList();
+
+      if (rootManifests.isNotEmpty) {
+        await analyzePackage(root, file.name);
       }
 
-      final details = StringBuffer()
-        ..writeln('Arquivo: ${file.name}')
-        ..writeln('Arquivos internos: ${archive.length}')
-        ..writeln('Manifests encontrados: $manifestCount')
-        ..writeln();
+      for (int i = 0; i < nestedPackages.length; i++) {
+        final entry = nestedPackages[i];
 
-      if (manifests.isNotEmpty) {
-        final header = manifests.first['header'];
+        final progress = nestedPackages.isEmpty
+            ? 0.50
+            : 0.25 + (0.35 * (i + 1) / nestedPackages.length);
 
-        if (header is Map) {
-          details.writeln('Nome: ${header['name'] ?? 'Não identificado'}');
-          details.writeln('Versão: ${header['version'] ?? 'Não identificada'}');
+        await updateProgress(
+          'Abrindo pacote ${i + 1}/${nestedPackages.length}: '
+          '${entry.name}...',
+          progress,
+        );
+
+        try {
+          final innerBytes = List<int>.from(entry.content);
+
+          if (innerBytes.length > 100 * 1024 * 1024) {
+            warnings.add('${entry.name}: pacote interno muito grande.');
+            continue;
+          }
+
+          final inner = ZipDecoder().decodeBytes(innerBytes);
+
+          if (inner.files.length > 5000) {
+            warnings.add('${entry.name}: arquivos demais.');
+            continue;
+          }
+
+          await analyzePackage(inner, entry.name);
+        } catch (_) {
+          errors.add('${entry.name}: pacote interno inválido.');
         }
       }
 
-      details.writeln();
+      if (nestedPackages.isEmpty && rootManifests.isEmpty) {
+        warnings.add(
+          'Nenhum manifest foi encontrado na raiz ou em pacotes internos.',
+        );
+      }
+
+      await updateProgress('Conferindo dependências...', 0.78);
+
+      for (final dependency in dependencies) {
+        final uuid = dependency['uuid']!;
+        final owner = dependency['owner']!;
+
+        if (!headerUuids.containsKey(uuid)) {
+          warnings.add(
+            '$owner: dependência $uuid não encontrada nos pacotes '
+            'selecionados. Ela pode ser externa.',
+          );
+        }
+      }
+
+      await updateProgress('Montando relatório...', 0.92);
+
+      final report = StringBuffer();
+
+      report.writeln('MACHINE GUARDIAN - RELATÓRIO');
+      report.writeln('Arquivo: ${file.name}');
+      report.writeln('Tamanho: ${(length / 1024).toStringAsFixed(1)} KB');
+      report.writeln('Pacotes analisados: $packageCount');
+      report.writeln('Arquivos lidos: $totalFiles');
+      report.writeln('Manifests válidos: $manifestCount');
+      report.writeln('READMEs encontrados: $readmeCount');
+      report.writeln();
+
+      report.writeln('=== PACOTES E IDENTIFICAÇÕES ===');
+
+      for (final item in reports) {
+        report.writeln(item);
+        report.writeln();
+      }
+
+      report.writeln('=== ERROS ===');
+
+      if (errors.isEmpty) {
+        report.writeln('Nenhum erro estrutural conhecido encontrado.');
+      } else {
+        for (final error in errors) {
+          report.writeln('ERRO: $error');
+        }
+      }
+
+      report.writeln();
+      report.writeln('=== AVISOS ===');
 
       if (warnings.isEmpty) {
-        details.writeln('Nenhum problema estrutural conhecido foi encontrado.');
+        report.writeln('Nenhum aviso.');
       } else {
-        details.writeln('Pontos para verificar:');
-
         for (final warning in warnings) {
-          details.writeln('• $warning');
+          report.writeln('AVISO: $warning');
         }
       }
+
+      report.writeln();
+      report.writeln('=== ÁRVORE DE ARQUIVOS ===');
+
+      for (final item in tree) {
+        report.writeln(item);
+      }
+
+      if (totalFiles > tree.length) {
+        report.writeln(
+          '... e mais ${totalFiles - tree.length} arquivos.',
+        );
+      }
+
+      report.writeln();
+      report.writeln('=== ORIENTAÇÕES ===');
+
+      if (errors.isEmpty && warnings.isEmpty) {
+        report.writeln(
+          'Não foram encontrados problemas estruturais conhecidos. '
+          'Isso não garante compatibilidade completa com o Minecraft.',
+        );
+      } else {
+        report.writeln(
+          'Revise os erros e avisos acima. '
+          'O Guardian ainda não altera o arquivo original.',
+        );
+      }
+
+      await updateProgress('Análise concluída!', 1);
 
       if (!mounted) return;
 
       setState(() {
-        resultTitle = warnings.isEmpty
-            ? 'Análise concluída'
-            : 'Análise concluída com alertas';
+        resultTitle = errors.isNotEmpty
+            ? '${errors.length} erro(s) encontrado(s)'
+            : warnings.isNotEmpty
+                ? '${warnings.length} aviso(s) para verificar'
+                : 'Análise concluída sem alertas conhecidos';
 
-        resultDetails = details.toString();
+        resultDetails = report.toString();
         history.insert(0, file.name);
       });
     } catch (e) {
@@ -214,12 +515,10 @@ class _GuardianHomeState extends State<GuardianHome> {
     ];
 
     return Scaffold(
-      body: SafeArea(
-        child: pages[selectedPage],
-      ),
+      body: SafeArea(child: pages[selectedPage]),
       bottomNavigationBar: NavigationBar(
         backgroundColor: surface,
-        indicatorColor: purple.withValues(alpha: 0.2),
+        indicatorColor: purple.withValues(alpha: 0.18),
         selectedIndex: selectedPage,
         onDestinationSelected: (index) {
           setState(() => selectedPage = index);
@@ -252,16 +551,20 @@ class _GuardianHomeState extends State<GuardianHome> {
     return ListView(
       padding: const EdgeInsets.all(22),
       children: [
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
         Row(
           children: [
             Container(
               padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
-                color: purple.withValues(alpha: 0.15),
+                color: purple.withValues(alpha: 0.16),
                 borderRadius: BorderRadius.circular(15),
               ),
-              child: const Icon(Icons.shield_outlined, color: purple, size: 28),
+              child: const Icon(
+                Icons.shield_outlined,
+                color: purple,
+                size: 29,
+              ),
             ),
             const SizedBox(width: 12),
             const Column(
@@ -277,7 +580,7 @@ class _GuardianHomeState extends State<GuardianHome> {
                 ),
                 Text(
                   'Uma tecnologia da Machine Studio',
-                  style: TextStyle(color: Colors.white54, fontSize: 11),
+                  style: TextStyle(color: muted, fontSize: 11),
                 ),
               ],
             ),
@@ -298,8 +601,9 @@ class _GuardianHomeState extends State<GuardianHome> {
         ),
         const SizedBox(height: 10),
         const Text(
-          'Analise seus arquivos e encontre possíveis problemas nos seus pacotes.',
-          style: TextStyle(color: Colors.white60, height: 1.5),
+          'Analise seus pacotes, identifique possíveis problemas '
+          'e entenda melhor seus arquivos.',
+          style: TextStyle(color: muted, height: 1.5),
         ),
         const SizedBox(height: 28),
         Container(
@@ -311,22 +615,30 @@ class _GuardianHomeState extends State<GuardianHome> {
               end: Alignment.bottomRight,
             ),
             borderRadius: BorderRadius.circular(22),
-            border: Border.all(color: purple.withValues(alpha: 0.35)),
+            border: Border.all(
+              color: purple.withValues(alpha: 0.35),
+            ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Icon(Icons.document_scanner_outlined,
-                  color: purple, size: 30),
+              const Icon(
+                Icons.document_scanner_outlined,
+                color: purple,
+                size: 30,
+              ),
               const SizedBox(height: 17),
               const Text(
                 'Addon Scanner',
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
               const SizedBox(height: 7),
               const Text(
-                'Verifique a estrutura dos seus addons, manifests e identificações.',
-                style: TextStyle(color: Colors.white60, height: 1.5),
+                'Analise BP, RP, manifests, módulos, UUIDs e dependências.',
+                style: TextStyle(color: muted, height: 1.5),
               ),
               const SizedBox(height: 20),
               SizedBox(
@@ -335,12 +647,16 @@ class _GuardianHomeState extends State<GuardianHome> {
                   onPressed: scanning ? null : scanFile,
                   icon: scanning
                       ? const SizedBox(
-                          height: 18,
                           width: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                          ),
                         )
                       : const Icon(Icons.search),
-                  label: Text(scanning ? 'Analisando...' : 'Selecionar arquivo'),
+                  label: Text(
+                    scanning ? 'Analisando...' : 'Selecionar addon',
+                  ),
                   style: FilledButton.styleFrom(
                     backgroundColor: purple,
                     foregroundColor: Colors.white,
@@ -351,6 +667,41 @@ class _GuardianHomeState extends State<GuardianHome> {
             ],
           ),
         ),
+        if (scanning) ...[
+          const SizedBox(height: 18),
+          Container(
+            padding: const EdgeInsets.all(17),
+            decoration: BoxDecoration(
+              color: surface,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Análise em andamento',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                LinearProgressIndicator(
+                  value: scanProgress,
+                  color: purple,
+                  backgroundColor: Colors.white12,
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  scanStep,
+                  style: const TextStyle(color: muted, fontSize: 12),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  '${(scanProgress * 100).round()}%',
+                  style: const TextStyle(color: purple, fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (resultTitle != null) ...[
           const SizedBox(height: 22),
           resultCard(),
@@ -370,7 +721,7 @@ class _GuardianHomeState extends State<GuardianHome> {
         quickTile(
           Icons.history,
           'Histórico de análises',
-          'Consulte seus arquivos anteriores',
+          'Consulte os arquivos desta sessão',
           () => setState(() => selectedPage = 2),
         ),
       ],
@@ -378,30 +729,47 @@ class _GuardianHomeState extends State<GuardianHome> {
   }
 
   Widget resultCard() {
+    final hasError = resultTitle!.contains('erro');
+    final hasWarning = resultTitle!.contains('aviso');
+
+    final color = hasError
+        ? Colors.redAccent
+        : hasWarning
+            ? Colors.orangeAccent
+            : Colors.greenAccent;
+
     return Container(
       padding: const EdgeInsets.all(17),
       decoration: BoxDecoration(
         color: surface,
         borderRadius: BorderRadius.circular(17),
-        border: Border.all(color: purple.withValues(alpha: 0.4)),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            resultTitle!,
-            style: const TextStyle(
-              fontWeight: FontWeight.bold,
-              fontSize: 17,
-            ),
+          Row(
+            children: [
+              Icon(Icons.analytics_outlined, color: color),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  resultTitle!,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                  ),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           SelectableText(
             resultDetails ?? '',
             style: const TextStyle(
               color: Colors.white70,
               height: 1.6,
-              fontSize: 13,
+              fontSize: 12,
             ),
           ),
         ],
@@ -420,8 +788,8 @@ class _GuardianHomeState extends State<GuardianHome> {
         ),
         const SizedBox(height: 8),
         const Text(
-          'Recursos disponíveis no Machine Guardian.',
-          style: TextStyle(color: Colors.white54),
+          'Recursos do Machine Guardian.',
+          style: TextStyle(color: muted),
         ),
         const SizedBox(height: 25),
         quickTile(
@@ -445,7 +813,7 @@ class _GuardianHomeState extends State<GuardianHome> {
         quickTile(
           Icons.folder_copy_outlined,
           'Gerenciador de arquivos',
-          'Organização e gerenciamento de pacotes',
+          'Organização de pacotes',
           () => showComingSoon('Gerenciador de arquivos'),
         ),
       ],
@@ -464,7 +832,7 @@ class _GuardianHomeState extends State<GuardianHome> {
         const SizedBox(height: 8),
         const Text(
           'Arquivos analisados nesta sessão.',
-          style: TextStyle(color: Colors.white54),
+          style: TextStyle(color: muted),
         ),
         const SizedBox(height: 22),
         if (history.isEmpty)
@@ -474,8 +842,10 @@ class _GuardianHomeState extends State<GuardianHome> {
               children: [
                 Icon(Icons.history, size: 48, color: Colors.white24),
                 SizedBox(height: 15),
-                Text('Nenhuma análise realizada ainda.',
-                    style: TextStyle(color: Colors.white54)),
+                Text(
+                  'Nenhuma análise realizada ainda.',
+                  style: TextStyle(color: muted),
+                ),
               ],
             ),
           )
@@ -509,7 +879,7 @@ class _GuardianHomeState extends State<GuardianHome> {
           () => showAboutDialog(
             context: context,
             applicationName: 'Machine Guardian',
-            applicationVersion: '0.2.0',
+            applicationVersion: '0.3.0',
             children: const [
               Text('Desenvolvido pela Machine Studio.'),
             ],
@@ -528,7 +898,9 @@ class _GuardianHomeState extends State<GuardianHome> {
           () {
             setState(() => history.clear());
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Histórico limpo.')),
+              const SnackBar(
+                content: Text('Histórico limpo.'),
+              ),
             );
           },
         ),
@@ -550,8 +922,10 @@ class _GuardianHomeState extends State<GuardianHome> {
       ),
       child: ListTile(
         onTap: onTap,
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 16,
+          vertical: 7,
+        ),
         leading: Container(
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
@@ -562,11 +936,17 @@ class _GuardianHomeState extends State<GuardianHome> {
         ),
         title: Text(
           title,
-          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+          style: const TextStyle(
+            fontWeight: FontWeight.w600,
+            fontSize: 14,
+          ),
         ),
         subtitle: Text(
           subtitle,
-          style: const TextStyle(color: Colors.white54, fontSize: 12),
+          style: const TextStyle(
+            color: muted,
+            fontSize: 12,
+          ),
         ),
         trailing: const Icon(
           Icons.chevron_right,
@@ -578,7 +958,10 @@ class _GuardianHomeState extends State<GuardianHome> {
 
   void showComingSoon(String feature) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('$feature: em desenvolvimento.')),
+      SnackBar(
+        content: Text('$feature: em desenvolvimento.'),
+      ),
     );
   }
 }
+ 
