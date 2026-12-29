@@ -1,5 +1,13 @@
 
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:archive/archive.dart';
+
+const purple = Color(0xFF8B5CF6);
+const background = Color(0xFF09090D);
+const surface = Color(0xFF15151D);
 
 void main() {
   runApp(const MachineGuardianApp());
@@ -10,20 +18,18 @@ class MachineGuardianApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const green = Color(0xFF75E0A0);
-
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'Machine Guardian',
       theme: ThemeData(
-        useMaterial3: true,
         brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF0B1010),
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: green,
-          brightness: Brightness.dark,
-          surface: const Color(0xFF121A18),
+        scaffoldBackgroundColor: background,
+        colorScheme: const ColorScheme.dark(
+          primary: purple,
+          surface: surface,
         ),
+        useMaterial3: true,
+        fontFamily: 'Roboto',
       ),
       home: const GuardianHome(),
     );
@@ -38,22 +44,185 @@ class GuardianHome extends StatefulWidget {
 }
 
 class _GuardianHomeState extends State<GuardianHome> {
-  int selectedIndex = 0;
+  int selectedPage = 0;
+  bool scanning = false;
+  String? resultTitle;
+  String? resultDetails;
+  List<String> history = [];
 
-  final pages = const [
-    HomePage(),
-    ToolsPage(),
-    AboutPage(),
-  ];
+  Future<void> scanFile() async {
+    final file = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: ['mcaddon', 'mcpack', 'mcworld'],
+    );
+
+    if (file == null || !mounted) return;
+
+    setState(() {
+      scanning = true;
+      resultTitle = null;
+      resultDetails = null;
+    });
+
+    try {
+      final length = file.lengthSync() ?? await file.length();
+
+      if (length == null || length == 0) {
+        throw Exception('Não foi possível ler o arquivo.');
+      }
+
+      if (length > 100 * 1024 * 1024) {
+        throw Exception('Arquivo muito grande. Limite inicial: 100 MB.');
+      }
+
+      final bytes = await file.readAsBytes();
+      final archive = ZipDecoder().decodeBytes(bytes);
+
+      if (archive.isEmpty) {
+        throw Exception('O arquivo não contém arquivos ZIP reconhecíveis.');
+      }
+
+      if (archive.length > 2000) {
+        throw Exception('O pacote possui arquivos demais para esta análise.');
+      }
+
+      final manifests = <Map<String, dynamic>>[];
+      final warnings = <String>[];
+      final uuids = <String>{};
+      int manifestCount = 0;
+
+      for (final entry in archive) {
+        if (!entry.isFile) continue;
+
+        final name = entry.name.toLowerCase();
+
+        if (name.endsWith('manifest.json')) {
+          if (entry.size > 1024 * 1024) {
+            warnings.add('Um manifest.json ultrapassou o limite de leitura.');
+            continue;
+          }
+
+          try {
+            final content = utf8.decode(
+              List<int>.from(entry.content),
+            );
+
+            final data = jsonDecode(content);
+
+            if (data is! Map<String, dynamic>) {
+              warnings.add('Manifest com estrutura inesperada.');
+              continue;
+            }
+
+            manifestCount++;
+            manifests.add(data);
+
+            final header = data['header'];
+            final modules = data['modules'];
+
+            if (header is! Map || header['uuid'] == null) {
+              warnings.add('Manifest sem UUID de identificação no cabeçalho.');
+            } else {
+              final uuid = header['uuid'].toString().toLowerCase();
+
+              if (!uuids.add(uuid)) {
+                warnings.add('UUID repetido encontrado: $uuid');
+              }
+            }
+
+            if (modules is! List || modules.isEmpty) {
+              warnings.add('Manifest sem módulos identificados.');
+            } else {
+              for (final module in modules) {
+                if (module is Map && module['uuid'] != null) {
+                  final uuid = module['uuid'].toString().toLowerCase();
+
+                  if (!uuids.add(uuid)) {
+                    warnings.add('UUID de módulo repetido: $uuid');
+                  }
+                }
+              }
+            }
+          } catch (_) {
+            warnings.add('Não foi possível interpretar um manifest.json.');
+          }
+        }
+      }
+
+      if (manifestCount == 0) {
+        warnings.add('Nenhum manifest.json foi encontrado.');
+      }
+
+      final details = StringBuffer()
+        ..writeln('Arquivo: ${file.name}')
+        ..writeln('Arquivos internos: ${archive.length}')
+        ..writeln('Manifests encontrados: $manifestCount')
+        ..writeln();
+
+      if (manifests.isNotEmpty) {
+        final header = manifests.first['header'];
+
+        if (header is Map) {
+          details.writeln('Nome: ${header['name'] ?? 'Não identificado'}');
+          details.writeln('Versão: ${header['version'] ?? 'Não identificada'}');
+        }
+      }
+
+      details.writeln();
+
+      if (warnings.isEmpty) {
+        details.writeln('Nenhum problema estrutural conhecido foi encontrado.');
+      } else {
+        details.writeln('Pontos para verificar:');
+
+        for (final warning in warnings) {
+          details.writeln('• $warning');
+        }
+      }
+
+      if (!mounted) return;
+
+      setState(() {
+        resultTitle = warnings.isEmpty
+            ? 'Análise concluída'
+            : 'Análise concluída com alertas';
+
+        resultDetails = details.toString();
+        history.insert(0, file.name);
+      });
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        resultTitle = 'Não foi possível analisar';
+        resultDetails = e.toString().replaceFirst('Exception: ', '');
+      });
+    } finally {
+      if (mounted) {
+        setState(() => scanning = false);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final pages = [
+      homePage(),
+      toolsPage(),
+      historyPage(),
+      settingsPage(),
+    ];
+
     return Scaffold(
-      body: SafeArea(child: pages[selectedIndex]),
+      body: SafeArea(
+        child: pages[selectedPage],
+      ),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: selectedIndex,
+        backgroundColor: surface,
+        indicatorColor: purple.withValues(alpha: 0.2),
+        selectedIndex: selectedPage,
         onDestinationSelected: (index) {
-          setState(() => selectedIndex = index);
+          setState(() => selectedPage = index);
         },
         destinations: const [
           NavigationDestination(
@@ -62,305 +231,354 @@ class _GuardianHomeState extends State<GuardianHome> {
             label: 'Início',
           ),
           NavigationDestination(
-            icon: Icon(Icons.build_outlined),
-            selectedIcon: Icon(Icons.build),
+            icon: Icon(Icons.grid_view_outlined),
+            selectedIcon: Icon(Icons.grid_view),
             label: 'Ferramentas',
           ),
           NavigationDestination(
-            icon: Icon(Icons.info_outline),
-            selectedIcon: Icon(Icons.info),
-            label: 'Sobre',
+            icon: Icon(Icons.history),
+            label: 'Histórico',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            label: 'Configurações',
           ),
         ],
       ),
     );
   }
-}
 
-class HomePage extends StatelessWidget {
-  const HomePage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
+  Widget homePage() {
     return ListView(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(22),
       children: [
-        const SizedBox(height: 12),
+        const SizedBox(height: 14),
         Row(
           children: [
             Container(
-              width: 46,
-              height: 46,
+              padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
-                color: const Color(0xFF75E0A0).withOpacity(0.13),
-                borderRadius: BorderRadius.circular(14),
+                color: purple.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(15),
               ),
-              child: const Icon(
-                Icons.shield_moon,
-                color: Color(0xFF75E0A0),
-              ),
+              child: const Icon(Icons.shield_outlined, color: purple, size: 28),
             ),
             const SizedBox(width: 12),
-            const Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'MACHINE STUDIO',
-                    style: TextStyle(
-                      color: Color(0xFF75E0A0),
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 1.5,
-                    ),
+            const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'MACHINE GUARDIAN',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 1,
                   ),
-                  Text(
-                    'Machine Guardian',
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+                Text(
+                  'Uma tecnologia da Machine Studio',
+                  style: TextStyle(color: Colors.white54, fontSize: 11),
+                ),
+              ],
             ),
-            const Icon(Icons.more_vert, color: Colors.white70),
           ],
         ),
-        const SizedBox(height: 30),
+        const SizedBox(height: 38),
         const Text(
-          'Seu Minecraft, sob controle.',
-          style: TextStyle(fontSize: 25, fontWeight: FontWeight.bold),
+          'Seu Minecraft,',
+          style: TextStyle(fontSize: 29, fontWeight: FontWeight.w300),
         ),
-        const SizedBox(height: 8),
         const Text(
-          'Analise arquivos, confira compatibilidade e organize seus projetos.',
-          style: TextStyle(color: Colors.white70, height: 1.45),
+          'sob controle.',
+          style: TextStyle(
+            fontSize: 29,
+            fontWeight: FontWeight.bold,
+            color: purple,
+          ),
         ),
-        const SizedBox(height: 24),
+        const SizedBox(height: 10),
+        const Text(
+          'Analise seus arquivos e encontre possíveis problemas nos seus pacotes.',
+          style: TextStyle(color: Colors.white60, height: 1.5),
+        ),
+        const SizedBox(height: 28),
         Container(
-          padding: const EdgeInsets.all(18),
+          padding: const EdgeInsets.all(21),
           decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF19372B), Color(0xFF14221D)],
+            gradient: LinearGradient(
+              colors: [purple.withValues(alpha: 0.25), surface],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: const Color(0xFF315B45)),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: purple.withValues(alpha: 0.35)),
           ),
-          child: const Column(
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  Icon(Icons.shield_outlined, color: Color(0xFF75E0A0)),
-                  SizedBox(width: 8),
-                  Text(
-                    'CENTRAL DE DIAGNÓSTICO',
-                    style: TextStyle(
-                      color: Color(0xFFB8F3CD),
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 1,
-                    ),
+              const Icon(Icons.document_scanner_outlined,
+                  color: purple, size: 30),
+              const SizedBox(height: 17),
+              const Text(
+                'Addon Scanner',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 7),
+              const Text(
+                'Verifique a estrutura dos seus addons, manifests e identificações.',
+                style: TextStyle(color: Colors.white60, height: 1.5),
+              ),
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: scanning ? null : scanFile,
+                  icon: scanning
+                      ? const SizedBox(
+                          height: 18,
+                          width: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.search),
+                  label: Text(scanning ? 'Analisando...' : 'Selecionar arquivo'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: purple,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 15),
                   ),
-                ],
-              ),
-              SizedBox(height: 18),
-              Text(
-                'Tudo pronto para começar',
-                style: TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
-              ),
-              SizedBox(height: 7),
-              Text(
-                'O scanner está em desenvolvimento. Em breve você poderá selecionar arquivos para análise.',
-                style: TextStyle(color: Colors.white70, height: 1.4),
+                ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 26),
-        const Text(
-          'FERRAMENTAS',
-          style: TextStyle(
-            color: Color(0xFF75E0A0),
-            fontWeight: FontWeight.bold,
-            letterSpacing: 1.4,
-            fontSize: 12,
-          ),
-        ),
-        const SizedBox(height: 12),
-        const ToolTile(
-          icon: Icons.document_scanner_outlined,
-          title: 'Addon Scanner',
-          subtitle: 'Verificação de estrutura e arquivos',
-        ),
-        const ToolTile(
-          icon: Icons.extension_outlined,
-          title: 'Compatibilidade',
-          subtitle: 'Análise de possíveis conflitos entre addons',
-        ),
-        const ToolTile(
-          icon: Icons.folder_copy_outlined,
-          title: 'Proteção de arquivos',
-          subtitle: 'Organização e integridade dos arquivos',
-        ),
-        const ToolTile(
-          icon: Icons.description_outlined,
-          title: 'Relatórios',
-          subtitle: 'Resultados claros e fáceis de entender',
-        ),
-        const SizedBox(height: 18),
-        const Text(
-          'Machine Guardian  •  Versão 0.1.0',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: Colors.white38, fontSize: 12),
-        ),
-      ],
-    );
-  }
-}
-
-class ToolTile extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String subtitle;
-
-  const ToolTile({
-    super.key,
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: const Color(0xFF121A18),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFF26332D)),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              color: const Color(0xFF75E0A0).withOpacity(0.12),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(icon, color: const Color(0xFF75E0A0)),
-          ),
-          const SizedBox(width: 13),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  subtitle,
-                  style: const TextStyle(
-                    color: Colors.white60,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const Icon(Icons.chevron_right, color: Colors.white38),
+        if (resultTitle != null) ...[
+          const SizedBox(height: 22),
+          resultCard(),
         ],
-      ),
-    );
-  }
-}
-
-class ToolsPage extends StatelessWidget {
-  const ToolsPage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: const [
-        SizedBox(height: 18),
-        Text(
-          'Ferramentas',
-          style: TextStyle(fontSize: 27, fontWeight: FontWeight.bold),
+        const SizedBox(height: 28),
+        const Text(
+          'Acesso rápido',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
         ),
-        SizedBox(height: 8),
-        Text(
-          'Os módulos estão sendo desenvolvidos. As funções ainda não estão disponíveis nesta versão.',
-          style: TextStyle(color: Colors.white70, height: 1.4),
+        const SizedBox(height: 14),
+        quickTile(
+          Icons.grid_view_outlined,
+          'Todas as ferramentas',
+          'Explore os recursos do Guardian',
+          () => setState(() => selectedPage = 1),
         ),
-        SizedBox(height: 22),
-        ToolTile(
-          icon: Icons.document_scanner_outlined,
-          title: 'Addon Scanner',
-          subtitle: 'Analisar pacotes .mcaddon e .mcpack',
-        ),
-        ToolTile(
-          icon: Icons.extension_outlined,
-          title: 'Compatibilidade',
-          subtitle: 'Procurar possíveis conflitos',
-        ),
-        ToolTile(
-          icon: Icons.folder_copy_outlined,
-          title: 'Proteção de arquivos',
-          subtitle: 'Conferir integridade de arquivos',
-        ),
-        ToolTile(
-          icon: Icons.description_outlined,
-          title: 'Relatórios',
-          subtitle: 'Consultar e compartilhar resultados',
+        quickTile(
+          Icons.history,
+          'Histórico de análises',
+          'Consulte seus arquivos anteriores',
+          () => setState(() => selectedPage = 2),
         ),
       ],
     );
   }
-}
 
-class AboutPage extends StatelessWidget {
-  const AboutPage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(24),
+  Widget resultCard() {
+    return Container(
+      padding: const EdgeInsets.all(17),
+      decoration: BoxDecoration(
+        color: surface,
+        borderRadius: BorderRadius.circular(17),
+        border: Border.all(color: purple.withValues(alpha: 0.4)),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        children: const [
-          SizedBox(height: 22),
+        children: [
           Text(
-            'Sobre o projeto',
-            style: TextStyle(fontSize: 27, fontWeight: FontWeight.bold),
-          ),
-          SizedBox(height: 14),
-          Text(
-            'O Machine Guardian é um projeto da Machine Studio para ajudar criadores e jogadores de Minecraft Bedrock a entender melhor seus arquivos e addons.',
-            style: TextStyle(color: Colors.white70, height: 1.55),
-          ),
-          SizedBox(height: 18),
-          Text(
-            'Versão 0.1.0',
-            style: TextStyle(
-              color: Color(0xFF75E0A0),
+            resultTitle!,
+            style: const TextStyle(
               fontWeight: FontWeight.bold,
+              fontSize: 17,
             ),
           ),
-          SizedBox(height: 8),
-          Text(
-            'Esta versão é apenas a interface inicial. As ferramentas de análise ainda serão implementadas.',
-            style: TextStyle(color: Colors.white54, height: 1.5),
+          const SizedBox(height: 12),
+          SelectableText(
+            resultDetails ?? '',
+            style: const TextStyle(
+              color: Colors.white70,
+              height: 1.6,
+              fontSize: 13,
+            ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget toolsPage() {
+    return ListView(
+      padding: const EdgeInsets.all(22),
+      children: [
+        const SizedBox(height: 15),
+        const Text(
+          'Ferramentas',
+          style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Recursos disponíveis no Machine Guardian.',
+          style: TextStyle(color: Colors.white54),
+        ),
+        const SizedBox(height: 25),
+        quickTile(
+          Icons.document_scanner_outlined,
+          'Addon Scanner',
+          'Análise estrutural de pacotes Minecraft',
+          scanFile,
+        ),
+        quickTile(
+          Icons.compare_arrows,
+          'Compatibilidade',
+          'Verificação de conflitos entre addons',
+          () => showComingSoon('Compatibilidade'),
+        ),
+        quickTile(
+          Icons.verified_outlined,
+          'Integridade de arquivos',
+          'Verificações adicionais de integridade',
+          () => showComingSoon('Integridade de arquivos'),
+        ),
+        quickTile(
+          Icons.folder_copy_outlined,
+          'Gerenciador de arquivos',
+          'Organização e gerenciamento de pacotes',
+          () => showComingSoon('Gerenciador de arquivos'),
+        ),
+      ],
+    );
+  }
+
+  Widget historyPage() {
+    return ListView(
+      padding: const EdgeInsets.all(22),
+      children: [
+        const SizedBox(height: 15),
+        const Text(
+          'Histórico',
+          style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Arquivos analisados nesta sessão.',
+          style: TextStyle(color: Colors.white54),
+        ),
+        const SizedBox(height: 22),
+        if (history.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 65),
+            child: Column(
+              children: [
+                Icon(Icons.history, size: 48, color: Colors.white24),
+                SizedBox(height: 15),
+                Text('Nenhuma análise realizada ainda.',
+                    style: TextStyle(color: Colors.white54)),
+              ],
+            ),
+          )
+        else
+          ...history.map(
+            (name) => quickTile(
+              Icons.insert_drive_file_outlined,
+              name,
+              'Arquivo analisado nesta sessão',
+              () {},
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget settingsPage() {
+    return ListView(
+      padding: const EdgeInsets.all(22),
+      children: [
+        const SizedBox(height: 15),
+        const Text(
+          'Configurações',
+          style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 25),
+        quickTile(
+          Icons.info_outline,
+          'Sobre o Machine Guardian',
+          'Uma tecnologia da Machine Studio',
+          () => showAboutDialog(
+            context: context,
+            applicationName: 'Machine Guardian',
+            applicationVersion: '0.2.0',
+            children: const [
+              Text('Desenvolvido pela Machine Studio.'),
+            ],
+          ),
+        ),
+        quickTile(
+          Icons.palette_outlined,
+          'Aparência',
+          'Tema escuro com detalhes roxos',
+          () {},
+        ),
+        quickTile(
+          Icons.delete_outline,
+          'Limpar histórico',
+          'Apagar o histórico desta sessão',
+          () {
+            setState(() => history.clear());
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Histórico limpo.')),
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget quickTile(
+    IconData icon,
+    String title,
+    String subtitle,
+    VoidCallback onTap,
+  ) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 11),
+      decoration: BoxDecoration(
+        color: surface,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: ListTile(
+        onTap: onTap,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+        leading: Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: purple.withValues(alpha: 0.13),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Icon(icon, color: purple),
+        ),
+        title: Text(
+          title,
+          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: const TextStyle(color: Colors.white54, fontSize: 12),
+        ),
+        trailing: const Icon(
+          Icons.chevron_right,
+          color: Colors.white38,
+        ),
+      ),
+    );
+  }
+
+  void showComingSoon(String feature) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('$feature: em desenvolvimento.')),
     );
   }
 }
