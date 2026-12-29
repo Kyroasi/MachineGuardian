@@ -8,6 +8,7 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'services/security_inspection.dart';
+import 'services/addon_behavior_analyzer.dart';
 import 'services/addon_repair_service.dart';
 
 const purple = Color(0xFF9461FF);
@@ -265,6 +266,53 @@ class _GuardianHomeState extends State<GuardianHome> {
       selectedPage = 0;
     });
     await _saveHistory();
+  }
+
+  Future<void> analyzeAddonBehavior() async {
+    final file = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: ['mcaddon', 'mcpack', 'mcworld', 'zip'],
+    );
+    if (file == null || !mounted) return;
+    try {
+      final bytes = await file.readAsBytes();
+      final archive = ZipDecoder().decodeBytes(bytes, verify: true, throwOnError: true);
+      final reports = <String>[AddonBehaviorAnalyzer.analyze(archive)];
+      for (final nested in archive.files.where((e) =>
+          e.isFile && e.name.toLowerCase().endsWith('.mcpack'))) {
+        try {
+          final inner = ZipDecoder().decodeBytes(
+            nested.readBytes()!, verify: true, throwOnError: true,
+          );
+          reports.add('PACOTE INTERNO: ' + nested.name + '\\n' +
+              AddonBehaviorAnalyzer.analyze(inner));
+        } catch (_) {
+          reports.add('PACOTE INTERNO: ' + nested.name + ' — não foi possível abrir.');
+        }
+      }
+      final details = reports.join('\\n\\n');
+      final item = {
+        'name': file.name,
+        'title': 'Análise de comportamento concluída',
+        'details': details,
+        'date': DateTime.now().toIso8601String(),
+        'sha256': sha256.convert(bytes).toString(),
+      };
+      if (!mounted) return;
+      setState(() {
+        resultTitle = 'Análise de comportamento concluída';
+        resultDetails = details;
+        history.insert(0, item);
+        if (history.length > 50) history = history.take(50).toList();
+        selectedPage = 0;
+      });
+      await _saveHistory();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Não foi possível analisar o comportamento: ' + e.toString())),
+      );
+    }
   }
 
   Future<void> compareAddons() async {
@@ -1229,6 +1277,12 @@ class _GuardianHomeState extends State<GuardianHome> {
           'Addon Scanner',
           'Abrir a análise principal de addons',
           () => setState(() => selectedPage = 0),
+        ),
+        quickTile(
+          Icons.manage_search_outlined,
+          'Analisador de comportamento',
+          'Descubra comandos, eventos, APIs e requisitos dos addons',
+          analyzeAddonBehavior,
         ),
         quickTile(
           Icons.compare_arrows,
