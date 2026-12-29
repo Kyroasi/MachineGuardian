@@ -294,9 +294,9 @@ class _GuardianHomeState extends State<GuardianHome> {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-    return '\${hex.substring(0, 8)}-\${hex.substring(8, 12)}-'
-        '\${hex.substring(12, 16)}-\${hex.substring(16, 20)}-'
-        '\${hex.substring(20)}';
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
+        '${hex.substring(20)}';
   }
 
   final RegExp _uuidPattern = RegExp(
@@ -1263,19 +1263,19 @@ class _GuardianHomeState extends State<GuardianHome> {
       try {
         final decoded = jsonDecode(utf8.decode(entry.readBytes()!));
         if (decoded is! Map) {
-          manual.add('$packageName / \${entry.name}: JSON não é um objeto de manifesto.');
+          manual.add('$packageName / ${entry.name}: JSON não é um objeto de manifesto.');
           continue;
         }
         manifest = Map<String, dynamic>.from(decoded);
       } catch (_) {
-        manual.add('$packageName / \${entry.name}: JSON inválido; não é seguro reconstruí-lo automaticamente.');
+        manual.add('$packageName / ${entry.name}: JSON inválido; não é seguro reconstruí-lo automaticamente.');
         continue;
       }
 
       final header = manifest['header'];
       final modules = manifest['modules'];
       if (header is! Map || modules is! List || modules.isEmpty) {
-        manual.add('$packageName / \${entry.name}: cabeçalho ou lista de módulos ausente/inválida.');
+        manual.add('$packageName / ${entry.name}: cabeçalho ou lista de módulos ausente/inválida.');
         continue;
       }
 
@@ -1299,7 +1299,7 @@ class _GuardianHomeState extends State<GuardianHome> {
         final module = modules[i];
         if (module is! Map) {
           fixedModules.add(module);
-          manual.add('$packageName: módulo \${i + 1} tem estrutura inválida.');
+          manual.add('$packageName: módulo ${i + 1} tem estrutura inválida.');
           continue;
         }
         final moduleMap = Map<String, dynamic>.from(module);
@@ -1308,12 +1308,12 @@ class _GuardianHomeState extends State<GuardianHome> {
           final uuid = _createUuid();
           moduleMap['uuid'] = uuid;
           usedUuids.add(uuid);
-          changes.add('$packageName: UUID ausente do módulo \${i + 1} criado ($uuid).');
+          changes.add('$packageName: UUID ausente do módulo ${i + 1} criado ($uuid).');
           changed = true;
         } else if (!_uuidPattern.hasMatch(moduleUuid)) {
-          manual.add('$packageName: UUID do módulo \${i + 1} tem formato inválido; requer revisão manual.');
+          manual.add('$packageName: UUID do módulo ${i + 1} tem formato inválido; requer revisão manual.');
         } else if (!usedUuids.add(moduleUuid.toLowerCase())) {
-          manual.add('$packageName: UUID duplicado no módulo \${i + 1}; não alterado para preservar referências.');
+          manual.add('$packageName: UUID duplicado no módulo ${i + 1}; não alterado para preservar referências.');
         }
         fixedModules.add(moduleMap);
       }
@@ -1360,7 +1360,7 @@ class _GuardianHomeState extends State<GuardianHome> {
               index, ArchiveFile.bytes(entry.name, ZipEncoder().encodeBytes(inner)),
             );
           } catch (_) {
-            manual.add('\${entry.name}: pacote interno danificado ou não reconhecido; não foi modificado.');
+            manual.add('${entry.name}: pacote interno danificado ou não reconhecido; não foi modificado.');
           }
         }
       } else {
@@ -2293,7 +2293,7 @@ class _GuardianHomeState extends State<GuardianHome> {
 , caseSensitive: false), '',
       );
       final extension = lower.endsWith('.mcaddon') ? '.mcaddon' : '.mcpack';
-      final outputName = '\${base}_corrigido$extension';
+      final outputName = '${base}_corrigido$extension';
       final saved = await FilePicker.saveFile(
         fileName: outputName,
         bytes: Uint8List.fromList(outputBytes),
@@ -2312,8 +2312,8 @@ class _GuardianHomeState extends State<GuardianHome> {
         ..writeln('MACHINE GUARDIAN - RELATÓRIO DE REPARO')
         ..writeln('Original: $scannedFileName')
         ..writeln('Novo arquivo: $outputName')
-        ..writeln('SHA-256 do original: \${sha256.convert(original)}')
-        ..writeln('SHA-256 da cópia: \${sha256.convert(outputBytes)}')
+        ..writeln('SHA-256 do original: ${sha256.convert(original)}')
+        ..writeln('SHA-256 da cópia: ${sha256.convert(outputBytes)}')
         ..writeln()
         ..writeln('=== ALTERAÇÕES APLICADAS ===');
       if (changes.isEmpty) {
@@ -2339,7 +2339,7 @@ class _GuardianHomeState extends State<GuardianHome> {
       final details = report.toString();
       final item = {
         'name': outputName,
-        'title': changes.isEmpty ? 'Cópia gerada sem correções automáticas' : '\${changes.length} correção(ões) aplicada(s)',
+        'title': changes.isEmpty ? 'Cópia gerada sem correções automáticas' : '${changes.length} correção(ões) aplicada(s)',
         'details': details,
         'date': DateTime.now().toIso8601String(),
         'sha256': sha256.convert(outputBytes).toString(),
