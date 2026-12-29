@@ -147,6 +147,142 @@ class _GuardianHomeState extends State<GuardianHome> {
     );
   }
 
+  Future<void> checkFileIntegrity() async {
+    final file = await FilePicker.pickFile(type: FileType.any);
+    if (file == null || !mounted) return;
+    try {
+      final bytes = await file.readAsBytes();
+      final digest = sha256.convert(bytes).toString();
+      final details = 'MACHINE GUARDIAN - INTEGRIDADE\\n'
+          'Arquivo: ${file.name}\\n'
+          'Tamanho: ${bytes.length} bytes\\n'
+          'Algoritmo: SHA-256\\n'
+          'Hash: $digest\\n\\n'
+          'O hash identifica o conteúdo atual do arquivo. '
+          'Sem um hash confiável de referência, isso não determina '
+          'se o arquivo é seguro ou se foi alterado por terceiros.';
+      final item = {
+        'name': file.name,
+        'title': 'Verificação de integridade concluída',
+        'details': details,
+        'date': DateTime.now().toIso8601String(),
+        'sha256': digest,
+      };
+      setState(() {
+        resultTitle = 'Hash SHA-256 calculado';
+        resultDetails = details;
+        history.insert(0, item);
+        if (history.length > 50) history = history.take(50).toList();
+      });
+      await _saveHistory();
+      if (mounted) setState(() => selectedPage = 0);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Falha ao calcular hash: $e')),
+      );
+    }
+  }
+
+  Future<void> compareAddons() async {
+    final files = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['mcaddon', 'mcpack', 'mcworld'],
+    );
+    if (files.length < 2 || !mounted) {
+      if (mounted && files.length == 1) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Selecione pelo menos dois pacotes para comparar.')),
+        );
+      }
+      return;
+    }
+    final uuidOwners = <String, String>{};
+    final collisions = <String>[];
+    final notes = <String>[];
+    for (final file in files) {
+      try {
+        final bytes = await file.readAsBytes();
+        final archive = ZipDecoder().decodeBytes(bytes);
+        var found = 0;
+        for (final entry in archive.files.where((e) =>
+            e.isFile && e.name.toLowerCase().endsWith('manifest.json'))) {
+          try {
+            final decoded = jsonDecode(utf8.decode(List<int>.from(entry.content)));
+            if (decoded is! Map) continue;
+            final header = decoded['header'];
+            if (header is Map && header['uuid'] != null) {
+              final uuid = header['uuid'].toString().toLowerCase();
+              found++;
+              if (uuidOwners.containsKey(uuid)) {
+                collisions.add('UUID de cabeçalho $uuid aparece em '
+                    '${uuidOwners[uuid]} e ${file.name}.');
+              } else {
+                uuidOwners[uuid] = file.name;
+              }
+            }
+            final modules = decoded['modules'];
+            if (modules is List) {
+              for (final module in modules.whereType<Map>()) {
+                final uuid = module['uuid']?.toString().toLowerCase();
+                if (uuid == null || uuid.isEmpty) continue;
+                found++;
+                if (uuidOwners.containsKey(uuid)) {
+                  collisions.add('UUID de módulo $uuid aparece em '
+                      '${uuidOwners[uuid]} e ${file.name}.');
+                } else {
+                  uuidOwners[uuid] = file.name;
+                }
+              }
+            }
+          } catch (_) {
+            notes.add('${file.name}: manifesto ilegível em ${entry.name}.');
+          }
+        }
+        notes.add('${file.name}: $found identificador(es) encontrado(s).');
+      } catch (_) {
+        notes.add('${file.name}: não foi possível abrir como pacote ZIP.');
+      }
+    }
+    final details = StringBuffer()
+      ..writeln('MACHINE GUARDIAN - COMPARAÇÃO')
+      ..writeln('Pacotes selecionados: ${files.length}')
+      ..writeln('UUIDs únicos: ${uuidOwners.length}')
+      ..writeln()
+      ..writeln('=== RESULTADO ===');
+    if (collisions.isEmpty) {
+      details.writeln('Nenhuma colisão de UUID foi identificada.');
+    } else {
+      for (final collision in collisions) {
+        details.writeln('CONFLITO: $collision');
+      }
+    }
+    details.writeln();
+    details.writeln('=== PACOTES ===');
+    for (final note in notes) {
+      details.writeln(note);
+    }
+    details.writeln();
+    details.writeln('Esta comparação verifica UUIDs declarados nos manifests. '
+        'Não executa os addons nem garante compatibilidade completa no jogo.');
+    final report = details.toString();
+    final item = {
+      'name': '${files.length} pacotes comparados',
+      'title': collisions.isEmpty ? 'Nenhuma colisão identificada' : '${collisions.length} colisão(ões) de UUID',
+      'details': report,
+      'date': DateTime.now().toIso8601String(),
+    };
+    if (!mounted) return;
+    setState(() {
+      resultTitle = item['title'] as String;
+      resultDetails = report;
+      history.insert(0, item);
+      if (history.length > 50) history = history.take(50).toList();
+      selectedPage = 0;
+    });
+    await _saveHistory();
+  }
+
   Future<void> scanFile() async {
     if (scanning) return;
 
@@ -901,19 +1037,19 @@ class _GuardianHomeState extends State<GuardianHome> {
         quickTile(
           Icons.compare_arrows,
           'Compatibilidade',
-          'Verificação de conflitos entre addons',
-          () => showComingSoon('Compatibilidade'),
+          'Compare UUIDs e identifique colisões entre pacotes',
+          compareAddons,
         ),
         quickTile(
           Icons.verified_outlined,
           'Integridade de arquivos',
-          'Verificações adicionais de integridade',
-          () => showComingSoon('Integridade de arquivos'),
+          'Calcule e exporte o hash SHA-256 de um arquivo',
+          checkFileIntegrity,
         ),
         quickTile(
           Icons.folder_copy_outlined,
           'Gerenciador de arquivos',
-          'Organização de pacotes',
+          'Inspecione arquivos e pacotes selecionados',
           () => showComingSoon('Gerenciador de arquivos'),
         ),
       ],
