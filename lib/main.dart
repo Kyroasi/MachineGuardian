@@ -7,6 +7,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'services/security_inspection.dart';
+import 'services/addon_repair_service.dart';
 
 const purple = Color(0xFF9461FF);
 const background = Color(0xFF09090D);
@@ -57,11 +59,32 @@ class _GuardianHomeState extends State<GuardianHome> {
   String? resultDetails;
 
   List<Map<String, dynamic>> history = [];
+  double textScale = 1.0;
+  bool compactUi = false;
+  Uint8List? selectedAddonBytes;
+  String? selectedAddonName;
+  bool repairingAddon = false;
 
   @override
   void initState() {
     super.initState();
     _loadHistory();
+    _loadPreferences();
+  }
+
+  Future<void> _loadPreferences() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      textScale = prefs.getDouble('guardian_text_scale') ?? 1.0;
+      compactUi = prefs.getBool('guardian_compact_ui') ?? false;
+    });
+  }
+
+  Future<void> _savePreferences() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('guardian_text_scale', textScale);
+    await prefs.setBool('guardian_compact_ui', compactUi);
   }
 
   Future<void> _loadHistory() async {
@@ -148,38 +171,40 @@ class _GuardianHomeState extends State<GuardianHome> {
   }
 
   Future<void> checkFileIntegrity() async {
-    final file = await FilePicker.pickFile(type: FileType.any);
+    final file = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: ['mcaddon', 'mcpack', 'mcworld', 'zip'],
+    );
     if (file == null || !mounted) return;
     try {
       final bytes = await file.readAsBytes();
       final digest = sha256.convert(bytes).toString();
-      final details = 'MACHINE GUARDIAN - INTEGRIDADE\\n'
-          'Arquivo: ${file.name}\\n'
-          'Tamanho: ${bytes.length} bytes\\n'
-          'Algoritmo: SHA-256\\n'
-          'Hash: $digest\\n\\n'
-          'O hash identifica o conteúdo atual do arquivo. '
-          'Sem um hash confiável de referência, isso não determina '
-          'se o arquivo é seguro ou se foi alterado por terceiros.';
+      final archive = ZipDecoder().decodeBytes(bytes, verify: true, throwOnError: true);
+      final report = SecurityInspection.inspect(archive, digest);
+      final details = report.text;
+      final title = report.warnings == 0
+          ? 'Inspeção concluída: sem indicadores conhecidos'
+          : '${report.warnings} indicador(es) para revisar';
       final item = {
         'name': file.name,
-        'title': 'Verificação de integridade concluída',
+        'title': title,
         'details': details,
         'date': DateTime.now().toIso8601String(),
         'sha256': digest,
       };
+      if (!mounted) return;
       setState(() {
-        resultTitle = 'Hash SHA-256 calculado';
+        resultTitle = title;
         resultDetails = details;
         history.insert(0, item);
         if (history.length > 50) history = history.take(50).toList();
+        selectedPage = 0;
       });
       await _saveHistory();
-      if (mounted) setState(() => selectedPage = 0);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Falha ao calcular hash: $e')),
+        SnackBar(content: Text('Não foi possível inspecionar o arquivo: $e')),
       );
     }
   }
@@ -283,6 +308,69 @@ class _GuardianHomeState extends State<GuardianHome> {
     await _saveHistory();
   }
 
+  Future<void> repairSelectedAddon() async {
+    if (repairingAddon || selectedAddonBytes == null || selectedAddonName == null) return;
+    final originalName = selectedAddonName!;
+    final lower = originalName.toLowerCase();
+    if (!lower.endsWith('.mcaddon') && !lower.endsWith('.mcpack')) return;
+    setState(() => repairingAddon = true);
+    try {
+      final original = Uint8List.fromList(selectedAddonBytes!);
+      final result = AddonRepairService.repair(original, originalName);
+      final extension = lower.endsWith('.mcaddon') ? '.mcaddon' : '.mcpack';
+      final base = originalName.substring(0, originalName.length - extension.length);
+      final outputName = base + '_corrigido' + extension;
+      final saved = await FilePicker.saveFile(
+        fileName: outputName,
+        bytes: result.bytes,
+        mimeType: 'application/zip',
+        dialogTitle: 'Salvar cópia corrigida do addon',
+      );
+      if (!mounted) return;
+      if (saved == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Salvamento cancelado. O original foi preservado.')),
+        );
+        return;
+      }
+      final details = result.report +
+          '\nOriginal: ' + originalName +
+          '\nGerado: ' + outputName +
+          '\nSHA-256 original: ' + sha256.convert(original).toString() +
+          '\nSHA-256 gerado: ' + sha256.convert(result.bytes).toString() +
+          '\nO original não foi sobrescrito.';
+      final title = result.changes.isEmpty
+          ? 'Pacote reempacotado; sem correção segura aplicada'
+          : result.changes.length.toString() + ' correção(ões) aplicada(s)';
+      final item = {
+        'name': outputName,
+        'title': title,
+        'details': details,
+        'date': DateTime.now().toIso8601String(),
+        'sha256': sha256.convert(result.bytes).toString(),
+      };
+      setState(() {
+        resultTitle = title;
+        resultDetails = details;
+        history.insert(0, item);
+        if (history.length > 50) history = history.take(50).toList();
+        selectedPage = 0;
+      });
+      await _saveHistory();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Novo pacote salvo: ' + outputName)),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Falha no reparo: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => repairingAddon = false);
+    }
+  }
+
   Future<void> scanFile() async {
     if (scanning) return;
 
@@ -315,6 +403,14 @@ class _GuardianHomeState extends State<GuardianHome> {
       await updateProgress('Lendo arquivo selecionado...', 0.05);
 
       final bytes = await file.readAsBytes();
+      if (file.name.toLowerCase().endsWith('.mcaddon') ||
+          file.name.toLowerCase().endsWith('.mcpack')) {
+        selectedAddonBytes = Uint8List.fromList(bytes);
+        selectedAddonName = file.name;
+      } else {
+        selectedAddonBytes = null;
+        selectedAddonName = null;
+      }
 
       await updateProgress('Abrindo pacote principal...', 0.12);
 
@@ -741,7 +837,12 @@ class _GuardianHomeState extends State<GuardianHome> {
     ];
 
     return Scaffold(
-      body: SafeArea(child: pages[selectedPage]),
+      body: MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+          textScaler: TextScaler.linear(textScale),
+        ),
+        child: SafeArea(child: pages[selectedPage]),
+      ),
       bottomNavigationBar: NavigationBar(
         backgroundColor: surface,
         indicatorColor: purple.withValues(alpha: 0.18),
@@ -998,6 +1099,20 @@ class _GuardianHomeState extends State<GuardianHome> {
               fontSize: 12,
             ),
           ),
+          if (selectedAddonBytes != null && selectedAddonName != null) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: repairingAddon ? null : repairSelectedAddon,
+                icon: repairingAddon
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.build_circle_outlined),
+                label: Text(repairingAddon ? 'Reparando...' : 'Tentar corrigir e gerar novo addon'),
+                style: FilledButton.styleFrom(backgroundColor: purple, foregroundColor: Colors.white),
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Align(
             alignment: Alignment.centerRight,
@@ -1031,8 +1146,8 @@ class _GuardianHomeState extends State<GuardianHome> {
         quickTile(
           Icons.document_scanner_outlined,
           'Addon Scanner',
-          'Análise estrutural de pacotes Minecraft',
-          scanFile,
+          'Abrir a análise principal de addons',
+          () => setState(() => selectedPage = 0),
         ),
         quickTile(
           Icons.compare_arrows,
@@ -1043,7 +1158,7 @@ class _GuardianHomeState extends State<GuardianHome> {
         quickTile(
           Icons.verified_outlined,
           'Integridade de arquivos',
-          'Calcule e exporte o hash SHA-256 de um arquivo',
+          '30 verificações locais de integridade e indicadores suspeitos',
           checkFileIntegrity,
         ),
         quickTile(
@@ -1121,11 +1236,37 @@ class _GuardianHomeState extends State<GuardianHome> {
             ],
           ),
         ),
-        quickTile(
-          Icons.palette_outlined,
-          'Aparência',
-          'Tema escuro com detalhes roxos',
-          () {},
+        Container(
+          padding: const EdgeInsets.all(16),
+          margin: const EdgeInsets.only(bottom: 12),
+          decoration: BoxDecoration(color: surface, borderRadius: BorderRadius.circular(16)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Aparência', style: TextStyle(fontWeight: FontWeight.w600)),
+              const SizedBox(height: 8),
+              Text('Escala do texto: ${(textScale * 100).round()}%', style: const TextStyle(color: muted)),
+              Slider(
+                value: textScale,
+                min: 0.85,
+                max: 1.25,
+                divisions: 8,
+                activeColor: purple,
+                onChanged: (v) => setState(() => textScale = v),
+                onChangeEnd: (_) => _savePreferences(),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Interface compacta'),
+                subtitle: const Text('Reduz espaços entre os elementos'),
+                value: compactUi,
+                onChanged: (v) async {
+                  setState(() => compactUi = v);
+                  await _savePreferences();
+                },
+              ),
+            ],
+          ),
         ),
         quickTile(
           Icons.delete_outline,
