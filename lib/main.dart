@@ -234,28 +234,26 @@ class _GuardianHomeState extends State<GuardianHome> {
   }
 
   Future<void> openFileManager() async {
-    final selection = await FilePicker.pickFiles(
-      type: FileType.any,
-      allowMultiple: true,
-      withData: true,
-    );
-    if (selection == null || !mounted) return;
+    final files = await FilePicker.pickFiles(type: FileType.any);
+    if (files.isEmpty || !mounted) return;
+
     final lines = <String>[];
-    for (final file in selection.files) {
-      final bytes = file.bytes ?? await file.xFile.readAsBytes();
+    for (final file in files) {
+      final bytes = await file.readAsBytes();
       lines.add('Arquivo: ${file.name}');
       lines.add('Tamanho: ${bytes.length} bytes');
       lines.add('Formato: ${file.extension?.toUpperCase() ?? 'desconhecido'}');
       lines.add('SHA-256: ${sha256.convert(bytes)}');
       lines.add('');
     }
-    final details = 'MACHINE GUARDIAN — GERENCIADOR DE ARQUIVOS\n'
-        'Itens selecionados: ${selection.files.length}\n\n'
-        '${lines.join('\n')}'
+
+    final details = 'MACHINE GUARDIAN — GERENCIADOR DE ARQUIVOS\\n'
+        'Itens selecionados: ${files.length}\\n\\n'
+        '${lines.join('\\n')}'
         'Os arquivos originais não foram alterados.';
     if (!mounted) return;
     setState(() {
-      resultTitle = '${selection.files.length} arquivo(s) inspecionado(s)';
+      resultTitle = '${files.length} arquivo(s) inspecionado(s)';
       resultDetails = details;
       history.insert(0, {
         'name': 'Seleção de arquivos',
