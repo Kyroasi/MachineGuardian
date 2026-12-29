@@ -180,11 +180,35 @@ class _GuardianHomeState extends State<GuardianHome> {
       final bytes = await file.readAsBytes();
       final digest = sha256.convert(bytes).toString();
       final archive = ZipDecoder().decodeBytes(bytes, verify: true, throwOnError: true);
-      final report = SecurityInspection.inspect(archive, digest);
-      final details = report.text;
-      final title = report.warnings == 0
+      final reports = <SecurityReport>[
+        SecurityInspection.inspect(archive, digest),
+      ];
+      for (final nested in archive.files.where((entry) =>
+          entry.isFile && entry.name.toLowerCase().endsWith('.mcpack'))) {
+        try {
+          final inner = ZipDecoder().decodeBytes(
+            nested.readBytes()!, verify: true, throwOnError: true,
+          );
+          reports.add(SecurityInspection.inspect(inner, digest));
+        } catch (_) {
+          reports.add(SecurityReport(
+            [const SecurityCheck(
+              'Pacote interno',
+              CheckStatus.warning,
+              'O MCpack interno não pôde ser aberto para inspeção.',
+            )],
+            digest,
+          ));
+        }
+      }
+      final totalWarnings = reports.fold<int>(0, (sum, r) => sum + r.warnings);
+      final details = reports.asMap().entries.map((entry) {
+        final prefix = entry.key == 0 ? 'PACOTE PRINCIPAL' : 'PACOTE INTERNO ${entry.key}';
+        return prefix + '\n' + entry.value.text;
+      }).join('\n\n');
+      final title = totalWarnings == 0
           ? 'Inspeção concluída: sem indicadores conhecidos'
-          : '${report.warnings} indicador(es) para revisar';
+          : '${totalWarnings} indicador(es) para revisar';
       final item = {
         'name': file.name,
         'title': title,
@@ -207,6 +231,42 @@ class _GuardianHomeState extends State<GuardianHome> {
         SnackBar(content: Text('Não foi possível inspecionar o arquivo: $e')),
       );
     }
+  }
+
+  Future<void> openFileManager() async {
+    final selection = await FilePicker.pickFiles(
+      type: FileType.any,
+      allowMultiple: true,
+      withData: true,
+    );
+    if (selection == null || !mounted) return;
+    final lines = <String>[];
+    for (final file in selection.files) {
+      final bytes = file.bytes ?? await file.xFile.readAsBytes();
+      lines.add('Arquivo: ${file.name}');
+      lines.add('Tamanho: ${bytes.length} bytes');
+      lines.add('Formato: ${file.extension?.toUpperCase() ?? 'desconhecido'}');
+      lines.add('SHA-256: ${sha256.convert(bytes)}');
+      lines.add('');
+    }
+    final details = 'MACHINE GUARDIAN — GERENCIADOR DE ARQUIVOS\n'
+        'Itens selecionados: ${selection.files.length}\n\n'
+        '${lines.join('\n')}'
+        'Os arquivos originais não foram alterados.';
+    if (!mounted) return;
+    setState(() {
+      resultTitle = '${selection.files.length} arquivo(s) inspecionado(s)';
+      resultDetails = details;
+      history.insert(0, {
+        'name': 'Seleção de arquivos',
+        'title': resultTitle,
+        'details': details,
+        'date': DateTime.now().toIso8601String(),
+      });
+      if (history.length > 50) history = history.take(50).toList();
+      selectedPage = 0;
+    });
+    await _saveHistory();
   }
 
   Future<void> compareAddons() async {
@@ -876,7 +936,7 @@ class _GuardianHomeState extends State<GuardianHome> {
 
   Widget homePage() {
     return ListView(
-      padding: const EdgeInsets.all(22),
+      padding: EdgeInsets.all(compactUi ? 14 : 22),
       children: [
         const SizedBox(height: 12),
         Row(
@@ -915,11 +975,11 @@ class _GuardianHomeState extends State<GuardianHome> {
         ),
         const SizedBox(height: 38),
         const Text(
-          'Seu Minecraft,',
+          'Gerencie seus addons',
           style: TextStyle(fontSize: 29, fontWeight: FontWeight.w300),
         ),
         const Text(
-          'sob controle.',
+          'com mais clareza.',
           style: TextStyle(
             fontSize: 29,
             fontWeight: FontWeight.bold,
@@ -928,8 +988,7 @@ class _GuardianHomeState extends State<GuardianHome> {
         ),
         const SizedBox(height: 10),
         const Text(
-          'Analise seus pacotes, identifique possíveis problemas '
-          'e entenda melhor seus arquivos.',
+          'Diagnóstico de pacotes Bedrock, comparação de dependências e inspeção local de segurança.',
           style: TextStyle(color: muted, height: 1.5),
         ),
         const SizedBox(height: 28),
@@ -1033,6 +1092,30 @@ class _GuardianHomeState extends State<GuardianHome> {
           const SizedBox(height: 22),
           resultCard(),
         ],
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.white10),
+          ),
+          child: const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('O que vale conferir antes de importar',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
+              SizedBox(height: 8),
+              Text(
+                '• O header UUID identifica o pacote; o UUID do módulo identifica cada módulo.\n'
+                '• A dependência de um Resource Pack precisa apontar para o UUID correto do Behavior Pack ou vice-versa, conforme a estrutura do addon.\n'
+                '• Uma versão mínima do Minecraft incompatível pode impedir o carregamento mesmo com manifest válido.\n'
+                '• Scripts podem depender de APIs experimentais ou de uma versão específica do jogo.',
+                style: TextStyle(color: muted, height: 1.5, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 28),
         const Text(
           'Acesso rápido',
@@ -1066,10 +1149,10 @@ class _GuardianHomeState extends State<GuardianHome> {
             : Colors.greenAccent;
 
     return Container(
-      padding: const EdgeInsets.all(17),
+      padding: EdgeInsets.all(compactUi ? 13 : 17),
       decoration: BoxDecoration(
         color: surface,
-        borderRadius: BorderRadius.circular(17),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: color.withValues(alpha: 0.4)),
       ),
       child: Column(
@@ -1084,7 +1167,7 @@ class _GuardianHomeState extends State<GuardianHome> {
                   resultTitle!,
                   style: const TextStyle(
                     fontWeight: FontWeight.bold,
-                    fontSize: 16,
+                    fontSize: 15,
                   ),
                 ),
               ),
@@ -1096,7 +1179,7 @@ class _GuardianHomeState extends State<GuardianHome> {
             style: const TextStyle(
               color: Colors.white70,
               height: 1.6,
-              fontSize: 12,
+              fontSize: 13,
             ),
           ),
           if (selectedAddonBytes != null && selectedAddonName != null) ...[
@@ -1165,7 +1248,7 @@ class _GuardianHomeState extends State<GuardianHome> {
           Icons.folder_copy_outlined,
           'Gerenciador de arquivos',
           'Inspecione arquivos e pacotes selecionados',
-          () => showComingSoon('Gerenciador de arquivos'),
+          openFileManager,
         ),
       ],
     );
@@ -1293,7 +1376,7 @@ class _GuardianHomeState extends State<GuardianHome> {
     VoidCallback onTap,
   ) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 11),
+      margin: EdgeInsets.only(bottom: compactUi ? 7 : 11),
       decoration: BoxDecoration(
         color: surface,
         borderRadius: BorderRadius.circular(16),
