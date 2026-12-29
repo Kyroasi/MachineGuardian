@@ -55,8 +55,8 @@ class AddonRepairService {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     final hex = bytes.map((v) => v.toRadixString(16).padLeft(2, '0')).join();
-    return '\${hex.substring(0, 8)}-\${hex.substring(8, 12)}-'
-        '\${hex.substring(12, 16)}-\${hex.substring(16, 20)}-\${hex.substring(20)}';
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
   static AddonRepairResult repair(Uint8List input, String fileName) {
@@ -99,7 +99,7 @@ class AddonRepairService {
             ZipEncoder().encodeBytes(inner),
           ));
         } catch (e) {
-          manual.add('\${entry.name}: pacote interno não pôde ser processado (\$e).');
+          manual.add('${entry.name}: pacote interno não pôde ser processado (\$e).');
         }
       }
     }
@@ -139,19 +139,19 @@ class AddonRepairService {
       try {
         final decoded = jsonDecode(utf8.decode(entry.readBytes()!));
         if (decoded is! Map) {
-          manual.add('\$packageName/\${entry.name}: manifesto não é um objeto JSON.');
+          manual.add('\$packageName/${entry.name}: manifesto não é um objeto JSON.');
           continue;
         }
         manifest = Map<String, dynamic>.from(decoded);
       } catch (_) {
-        manual.add('\$packageName/\${entry.name}: JSON inválido; não foi alterado.');
+        manual.add('\$packageName/${entry.name}: JSON inválido; não foi alterado.');
         continue;
       }
 
       final header = manifest['header'];
       final modules = manifest['modules'];
       if (header is! Map || modules is! List || modules.isEmpty) {
-        manual.add('\$packageName/\${entry.name}: header ou modules ausente/inválido.');
+        manual.add('\$packageName/${entry.name}: header ou modules ausente/inválido.');
         continue;
       }
 
@@ -175,7 +175,7 @@ class AddonRepairService {
         final value = modules[i];
         if (value is! Map) {
           fixedModules.add(value);
-          manual.add('\$packageName: módulo \${i + 1} tem formato inválido.');
+          manual.add('\$packageName: módulo ${i + 1} tem formato inválido.');
           continue;
         }
         final module = Map<String, dynamic>.from(value);
@@ -184,12 +184,12 @@ class AddonRepairService {
           final replacement = _newUuid();
           module['uuid'] = replacement;
           usedUuids.add(replacement);
-          changes.add('\$packageName: criado UUID ausente do módulo \${i + 1} (\$replacement).');
+          changes.add('\$packageName: criado UUID ausente do módulo ${i + 1} (\$replacement).');
           changed = true;
         } else if (!_uuid.hasMatch(moduleUuid)) {
-          manual.add('\$packageName: UUID do módulo \${i + 1} inválido; exige análise das referências.');
+          manual.add('\$packageName: UUID do módulo ${i + 1} inválido; exige análise das referências.');
         } else if (!usedUuids.add(moduleUuid.toLowerCase())) {
-          manual.add('\$packageName: UUID duplicado no módulo \${i + 1}; não alterado automaticamente.');
+          manual.add('\$packageName: UUID duplicado no módulo ${i + 1}; não alterado automaticamente.');
         }
         fixedModules.add(module);
       }
