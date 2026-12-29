@@ -94,12 +94,12 @@ class AddonRepairService {
             throwOnError: true,
           );
           _repairManifests(inner, entry.name, usedUuids, changes, manual);
-          root.addFile(ArchiveFile.bytes(
+          root.modifyAtIndex(index, ArchiveFile.bytes(
             entry.name,
             ZipEncoder().encodeBytes(inner),
           ));
         } catch (e) {
-          manual.add('${entry.name}: pacote interno não pôde ser processado (\$e).');
+          manual.add('${entry.name}: pacote interno não pôde ser processado ($e).');
         }
       }
     }
@@ -130,7 +130,7 @@ class AddonRepairService {
         .toList();
 
     if (manifests.isEmpty) {
-      manual.add('\$packageName: manifest.json não encontrado.');
+      manual.add('$packageName: manifest.json não encontrado.');
       return;
     }
 
@@ -139,19 +139,19 @@ class AddonRepairService {
       try {
         final decoded = jsonDecode(utf8.decode(entry.readBytes()!));
         if (decoded is! Map) {
-          manual.add('\$packageName/${entry.name}: manifesto não é um objeto JSON.');
+          manual.add('$packageName/${entry.name}: manifesto não é um objeto JSON.');
           continue;
         }
         manifest = Map<String, dynamic>.from(decoded);
       } catch (_) {
-        manual.add('\$packageName/${entry.name}: JSON inválido; não foi alterado.');
+        manual.add('$packageName/${entry.name}: JSON inválido; não foi alterado.');
         continue;
       }
 
       final header = manifest['header'];
       final modules = manifest['modules'];
       if (header is! Map || modules is! List || modules.isEmpty) {
-        manual.add('\$packageName/${entry.name}: header ou modules ausente/inválido.');
+        manual.add('$packageName/${entry.name}: header ou modules ausente/inválido.');
         continue;
       }
 
@@ -162,12 +162,12 @@ class AddonRepairService {
         final replacement = _newUuid();
         fixedHeader['uuid'] = replacement;
         usedUuids.add(replacement);
-        changes.add('\$packageName: criado UUID ausente do cabeçalho (\$replacement).');
+        changes.add('$packageName: criado UUID ausente do cabeçalho ($replacement).');
         changed = true;
       } else if (!_uuid.hasMatch(headerUuid)) {
-        manual.add('\$packageName: UUID do cabeçalho inválido; exige análise das referências.');
+        manual.add('$packageName: UUID do cabeçalho inválido; exige análise das referências.');
       } else if (!usedUuids.add(headerUuid.toLowerCase())) {
-        manual.add('\$packageName: UUID do cabeçalho duplicado; não alterado automaticamente.');
+        manual.add('$packageName: UUID do cabeçalho duplicado; não alterado automaticamente.');
       }
 
       final fixedModules = <dynamic>[];
@@ -175,7 +175,7 @@ class AddonRepairService {
         final value = modules[i];
         if (value is! Map) {
           fixedModules.add(value);
-          manual.add('\$packageName: módulo ${i + 1} tem formato inválido.');
+          manual.add('$packageName: módulo ${i + 1} tem formato inválido.');
           continue;
         }
         final module = Map<String, dynamic>.from(value);
@@ -184,12 +184,12 @@ class AddonRepairService {
           final replacement = _newUuid();
           module['uuid'] = replacement;
           usedUuids.add(replacement);
-          changes.add('\$packageName: criado UUID ausente do módulo ${i + 1} (\$replacement).');
+          changes.add('$packageName: criado UUID ausente do módulo ${i + 1} ($replacement).');
           changed = true;
         } else if (!_uuid.hasMatch(moduleUuid)) {
-          manual.add('\$packageName: UUID do módulo ${i + 1} inválido; exige análise das referências.');
+          manual.add('$packageName: UUID do módulo ${i + 1} inválido; exige análise das referências.');
         } else if (!usedUuids.add(moduleUuid.toLowerCase())) {
-          manual.add('\$packageName: UUID duplicado no módulo ${i + 1}; não alterado automaticamente.');
+          manual.add('$packageName: UUID duplicado no módulo ${i + 1}; não alterado automaticamente.');
         }
         fixedModules.add(module);
       }
