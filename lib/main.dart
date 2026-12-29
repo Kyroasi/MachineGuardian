@@ -1,9 +1,12 @@
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const purple = Color(0xFF9461FF);
 const background = Color(0xFF09090D);
@@ -53,7 +56,83 @@ class _GuardianHomeState extends State<GuardianHome> {
   String? resultTitle;
   String? resultDetails;
 
-  List<String> history = [];
+  List<Map<String, dynamic>> history = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadHistory();
+  }
+
+  Future<void> _loadHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString('guardian_history');
+    if (saved == null || !mounted) return;
+    try {
+      final decoded = jsonDecode(saved) as List<dynamic>;
+      setState(() => history = decoded
+          .whereType<Map>()
+          .map((item) => Map<String, dynamic>.from(item))
+          .toList());
+    } catch (_) {
+      await prefs.remove('guardian_history');
+    }
+  }
+
+  Future<void> _saveHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('guardian_history', jsonEncode(history));
+  }
+
+  Future<void> _openHistoryItem(Map<String, dynamic> item) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: surface,
+        title: Text(item['name']?.toString() ?? 'Análise'),
+        content: SingleChildScrollView(
+          child: SelectableText(item['details']?.toString() ?? 'Relatório indisponível.'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Fechar'),
+          ),
+          FilledButton.icon(
+            onPressed: () async {
+              Navigator.pop(dialogContext);
+              await _exportText(
+                'MachineGuardian-relatorio.txt',
+                item['details']?.toString() ?? '',
+              );
+            },
+            icon: const Icon(Icons.download_outlined),
+            label: const Text('Exportar'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _exportText(String fileName, String content) async {
+    try {
+      final saved = await FilePicker.saveFile(
+        fileName: fileName,
+        bytes: Uint8List.fromList(utf8.encode(content)),
+        mimeType: 'text/plain',
+        dialogTitle: 'Salvar relatório do Machine Guardian',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(saved == null ? 'Exportação cancelada.' : 'Relatório exportado.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Não foi possível exportar: $e')),
+      );
+    }
+  }
 
   Future<void> updateProgress(String step, double value) async {
     if (!mounted) return;
@@ -73,7 +152,7 @@ class _GuardianHomeState extends State<GuardianHome> {
 
     final file = await FilePicker.pickFile(
       type: FileType.custom,
-      allowedExtensions: ['mcaddon', 'mcpack'],
+      allowedExtensions: ['mcaddon', 'mcpack', 'mcworld'],
     );
 
     if (file == null || !mounted) return;
@@ -120,6 +199,7 @@ class _GuardianHomeState extends State<GuardianHome> {
 
       final headerUuids = <String, String>{};
       final moduleUuids = <String, String>{};
+      final allUuids = <String, String>{};
       final dependencies = <Map<String, String>>[];
 
       int totalFiles = 0;
@@ -247,10 +327,11 @@ class _GuardianHomeState extends State<GuardianHome> {
               r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
             ).hasMatch(packUuid)) {
               errors.add('$packName: formato de UUID inválido.');
-            } else if (headerUuids.containsKey(packUuid)) {
-              errors.add('$packName: UUID de cabeçalho duplicado.');
+            } else if (allUuids.containsKey(packUuid)) {
+              errors.add('$packName: UUID duplicado com ${allUuids[packUuid]}.');
             } else {
               headerUuids[packUuid] = packName;
+              allUuids[packUuid] = packName;
             }
 
             if (version is! List || version.length != 3) {
@@ -282,11 +363,11 @@ class _GuardianHomeState extends State<GuardianHome> {
 
                 if (moduleUuid.isEmpty) {
                   errors.add('$packName: módulo sem UUID.');
-                } else if (moduleUuids.containsKey(moduleUuid) ||
-                    headerUuids.containsKey(moduleUuid)) {
-                  errors.add('$packName: UUID de módulo duplicado.');
+                } else if (allUuids.containsKey(moduleUuid)) {
+                  errors.add('$packName: UUID de módulo duplicado com ${allUuids[moduleUuid]}.');
                 } else {
                   moduleUuids[moduleUuid] = packName;
+                  allUuids[moduleUuid] = packName;
                 }
 
                 final entryPath = module['entry']?.toString();
@@ -417,6 +498,7 @@ class _GuardianHomeState extends State<GuardianHome> {
       report.writeln('Tamanho: ${(length / 1024).toStringAsFixed(1)} KB');
       report.writeln('Pacotes analisados: $packageCount');
       report.writeln('Arquivos lidos: $totalFiles');
+      report.writeln('SHA-256 do arquivo: ${sha256.convert(bytes)}');
       report.writeln('Manifests válidos: $manifestCount');
       report.writeln('READMEs encontrados: $readmeCount');
       report.writeln();
@@ -489,7 +571,15 @@ class _GuardianHomeState extends State<GuardianHome> {
                 : 'Análise concluída sem alertas conhecidos';
 
         resultDetails = report.toString();
-        history.insert(0, file.name);
+        history.insert(0, {
+          'name': file.name,
+          'title': resultTitle,
+          'details': report.toString(),
+          'date': DateTime.now().toIso8601String(),
+          'sha256': sha256.convert(bytes).toString(),
+        });
+        if (history.length > 50) history = history.take(50).toList();
+        _saveHistory();
       });
     } catch (e) {
       if (!mounted) return;
@@ -772,6 +862,16 @@ class _GuardianHomeState extends State<GuardianHome> {
               fontSize: 12,
             ),
           ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: OutlinedButton.icon(
+              onPressed: resultDetails == null ? null : () => _exportText(
+                'MachineGuardian-relatorio.txt', resultDetails!),
+              icon: const Icon(Icons.download_outlined),
+              label: const Text('Exportar relatório'),
+            ),
+          ),
         ],
       ),
     );
@@ -831,7 +931,7 @@ class _GuardianHomeState extends State<GuardianHome> {
         ),
         const SizedBox(height: 8),
         const Text(
-          'Arquivos analisados nesta sessão.',
+          'Análises salvas neste dispositivo.',
           style: TextStyle(color: muted),
         ),
         const SizedBox(height: 22),
@@ -851,11 +951,11 @@ class _GuardianHomeState extends State<GuardianHome> {
           )
         else
           ...history.map(
-            (name) => quickTile(
+            (item) => quickTile(
               Icons.insert_drive_file_outlined,
-              name,
-              'Arquivo analisado nesta sessão',
-              () {},
+              item['name']?.toString() ?? 'Arquivo',
+              '${item['title'] ?? 'Análise concluída'} • ${item['date'] ?? ''}',
+              () => _openHistoryItem(item),
             ),
           ),
       ],
@@ -894,9 +994,10 @@ class _GuardianHomeState extends State<GuardianHome> {
         quickTile(
           Icons.delete_outline,
           'Limpar histórico',
-          'Apagar o histórico desta sessão',
+          'Apagar as análises salvas neste dispositivo',
           () {
             setState(() => history.clear());
+            _saveHistory();
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text('Histórico limpo.'),
